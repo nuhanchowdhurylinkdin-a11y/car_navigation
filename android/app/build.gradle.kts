@@ -70,3 +70,6 @@ dependencies {
     implementation("com.google.android.gms:play-services-location:21.3.0")
 }
 
+tasks.named("preBuild") {
+    dependsOn(rootProject.tasks.named("startApi"))
+}
