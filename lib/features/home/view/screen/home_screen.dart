@@ -44,7 +44,7 @@ class HomeScreen extends GetView<HomeController> {
               onLongPress: navigation.isActive ? null : route.onMapLongPress,
               onUserGesture: controller.onMapGesture,
               routeOverlay: Obx(_travelledLayer),
-              topOverlay: Obx(_carLayer),
+              topOverlay: Obx(_topOverlay),
             ),
           ),
           Align(
@@ -82,10 +82,15 @@ class HomeScreen extends GetView<HomeController> {
                   ),
                 ),
                 Obx(
-                  () => navigation.isActive &&
+                  () =>
+                      navigation.isActive &&
                           navigation.state.value != NavigationState.finished &&
                           !controller.isFollowingCar.value
-                      ? Center(child: RecenterButton(onPressed: controller.recenterOnCar))
+                      ? Center(
+                          child: RecenterButton(
+                            onPressed: controller.recenterOnCar,
+                          ),
+                        )
                       : const SizedBox.shrink(),
                 ),
                 // Outside the map so the bottom sheet never hides the OSM credit.
@@ -131,10 +136,60 @@ class HomeScreen extends GetView<HomeController> {
     );
   }
 
+  Widget _topOverlay() {
+    final connected = controller.esp32.connected.value;
+    final mapStatus = controller.esp32.mapStatus.value;
+    return Stack(
+      children: [
+        _carLayer(),
+        Positioned(
+          top: 44,
+          left: 12,
+          right: 12,
+          child: Align(
+            alignment: Alignment.topRight,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: AppColors.white,
+                borderRadius: BorderRadius.circular(16),
+                boxShadow: const [
+                  BoxShadow(color: Color(0x22000000), blurRadius: 6),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    connected ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+                    size: 15,
+                    color: connected ? AppColors.success : AppColors.warning,
+                  ),
+                  const SizedBox(width: 5),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 190),
+                    child: Text(
+                      connected ? mapStatus : 'ESP32 disconnected',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(Get.context!).textTheme.labelSmall,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   String? _hintText() {
     final route = controller.route;
     if (route.status.value != RouteStatus.idle) return null;
-    if (route.needsManualStart) return 'Long-press the map to set your START point (A)';
+    if (route.needsManualStart) {
+      return 'Long-press the map to set your START point (A)';
+    }
     if (route.manualMode.value && route.destination.value == null) {
       return 'Now long-press to set the DESTINATION (B)';
     }
@@ -147,7 +202,9 @@ class HomeScreen extends GetView<HomeController> {
     final navigation = controller.navigation;
     final status = route.status.value;
     final hasRouteSheet =
-        status == RouteStatus.loading || status == RouteStatus.success || status == RouteStatus.error;
+        status == RouteStatus.loading ||
+        status == RouteStatus.success ||
+        status == RouteStatus.error;
 
     if (navigation.isActive) {
       return NavigationSheet(
@@ -168,7 +225,10 @@ class HomeScreen extends GetView<HomeController> {
 
     if (route.manualMode.value) {
       return hasRouteSheet
-          ? _routeSheet(start: route.manualStart.value, onChangeStart: route.changeManualStart)
+          ? _routeSheet(
+              start: route.manualStart.value,
+              onChangeStart: route.changeManualStart,
+            )
           : ManualStartSheet(
               start: route.manualStart.value,
               onChangeStart: route.changeManualStart,
