@@ -12,19 +12,24 @@ class ManualStartSheet extends StatelessWidget {
     required this.start,
     required this.onChangeStart,
     required this.onUseMyLocation,
+    this.onBack,
   });
 
   final LatLng? start;
   final VoidCallback onChangeStart;
   final VoidCallback onUseMyLocation;
+  final VoidCallback? onBack;
 
   @override
   Widget build(BuildContext context) {
     final picked = start;
     return SheetPanel(
+      onBack: onBack,
       children: [
         SheetHeader(
-          eyebrow: picked == null ? 'MANUAL START · STEP 1 OF 2' : 'MANUAL START · STEP 2 OF 2',
+          eyebrow: picked == null
+              ? 'MANUAL START · STEP 1 OF 2'
+              : 'MANUAL START · STEP 2 OF 2',
           title: picked == null
               ? 'Long-press the map to set your start point'
               : 'Now long-press to set the destination',
@@ -41,11 +46,17 @@ class ManualStartSheet extends StatelessWidget {
             label: 'From: Start point',
             point: picked,
             filled: true,
-            trailing: SheetTextButton(label: 'Change', onPressed: onChangeStart),
+            trailing: SheetTextButton(
+              label: 'Change',
+              onPressed: onChangeStart,
+            ),
           ),
         ],
         const SizedBox(height: 12),
-        SheetTextButton(label: 'Try using my location again', onPressed: onUseMyLocation),
+        SheetTextButton(
+          label: 'Try using my location again',
+          onPressed: onUseMyLocation,
+        ),
       ],
     );
   }

@@ -3,11 +3,17 @@ import 'package:flutter/material.dart';
 import '../../../../core/utils/constants/colors.dart';
 
 class SheetPanel extends StatelessWidget {
-  const SheetPanel({super.key, required this.children, this.progressColor});
+  const SheetPanel({
+    super.key,
+    required this.children,
+    this.progressColor,
+    this.onBack,
+  });
 
   final List<Widget> children;
 
   final Color? progressColor;
+  final VoidCallback? onBack;
 
   @override
   Widget build(BuildContext context) {
@@ -17,7 +23,11 @@ class SheetPanel extends StatelessWidget {
         color: AppColors.white,
         borderRadius: radius,
         boxShadow: [
-          BoxShadow(color: Color(0x1F000000), blurRadius: 16, offset: Offset(0, -2)),
+          BoxShadow(
+            color: Color(0x1F000000),
+            blurRadius: 16,
+            offset: Offset(0, -2),
+          ),
         ],
       ),
       child: ClipRRect(
@@ -44,16 +54,25 @@ class SheetPanel extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Center(
-                      child: Container(
-                        width: 40,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: AppColors.textSecondary.withValues(alpha: 0.3),
-                          borderRadius: BorderRadius.circular(2),
+                      child: GestureDetector(
+                        onTap: onBack,
+                        behavior: HitTestBehavior.opaque,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Container(
+                            width: 40,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: AppColors.textSecondary.withValues(
+                                alpha: 0.3,
+                              ),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
                         ),
                       ),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 8),
                     ...children,
                   ],
                 ),
@@ -67,7 +86,12 @@ class SheetPanel extends StatelessWidget {
 }
 
 class SheetIconTile extends StatelessWidget {
-  const SheetIconTile({super.key, required this.color, this.icon, this.loading = false});
+  const SheetIconTile({
+    super.key,
+    required this.color,
+    this.icon,
+    this.loading = false,
+  });
 
   final Color color;
   final IconData? icon;
@@ -121,7 +145,9 @@ class SheetHeader extends StatelessWidget {
     final eyebrowText = eyebrow;
     final subtitleText = subtitle;
     return Row(
-      crossAxisAlignment: subtitleText == null ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+      crossAxisAlignment: subtitleText == null
+          ? CrossAxisAlignment.center
+          : CrossAxisAlignment.start,
       children: [
         if (showIcon) ...[
           SheetIconTile(color: color, icon: icon, loading: loading),
@@ -170,7 +196,11 @@ class SheetHeader extends StatelessWidget {
 }
 
 class SheetCloseButton extends StatelessWidget {
-  const SheetCloseButton({super.key, required this.onPressed, this.tooltip = 'Close'});
+  const SheetCloseButton({
+    super.key,
+    required this.onPressed,
+    this.tooltip = 'Close',
+  });
 
   final VoidCallback onPressed;
   final String tooltip;
@@ -209,7 +239,8 @@ class SheetPrimaryButton extends StatelessWidget {
         foregroundColor: AppColors.white,
         minimumSize: const Size.fromHeight(52),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        textStyle: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+        textStyle: Theme.of(context).textTheme.titleMedium
+            ?.copyWith(fontWeight: FontWeight.w600),
       ),
       icon: Icon(icon),
       label: Text(label),
@@ -218,7 +249,11 @@ class SheetPrimaryButton extends StatelessWidget {
 }
 
 class SheetSecondaryButton extends StatelessWidget {
-  const SheetSecondaryButton({super.key, required this.label, required this.onPressed});
+  const SheetSecondaryButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+  });
 
   final String label;
   final VoidCallback onPressed;
@@ -230,9 +265,12 @@ class SheetSecondaryButton extends StatelessWidget {
       style: OutlinedButton.styleFrom(
         foregroundColor: AppColors.textPrimary,
         minimumSize: const Size.fromHeight(52),
-        side: BorderSide(color: AppColors.textSecondary.withValues(alpha: 0.35)),
+        side: BorderSide(
+          color: AppColors.textSecondary.withValues(alpha: 0.35),
+        ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        textStyle: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+        textStyle: Theme.of(context).textTheme.titleMedium
+            ?.copyWith(fontWeight: FontWeight.w600),
       ),
       child: Text(label),
     );
@@ -240,7 +278,11 @@ class SheetSecondaryButton extends StatelessWidget {
 }
 
 class SheetTextButton extends StatelessWidget {
-  const SheetTextButton({super.key, required this.label, required this.onPressed});
+  const SheetTextButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+  });
 
   final String label;
   final VoidCallback onPressed;
@@ -251,7 +293,8 @@ class SheetTextButton extends StatelessWidget {
       onPressed: onPressed,
       style: TextButton.styleFrom(
         foregroundColor: AppColors.primary,
-        textStyle: Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+        textStyle: Theme.of(context).textTheme.bodyMedium
+            ?.copyWith(fontWeight: FontWeight.w600),
       ),
       child: Text(label),
     );
@@ -279,7 +322,8 @@ class SheetInfoChip extends StatelessWidget {
           Expanded(
             child: Text(
               text,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: AppColors.textPrimary),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: AppColors.textPrimary),
             ),
           ),
         ],
@@ -298,7 +342,8 @@ class SkeletonBox extends StatefulWidget {
   State<SkeletonBox> createState() => _SkeletonBoxState();
 }
 
-class _SkeletonBoxState extends State<SkeletonBox> with SingleTickerProviderStateMixin {
+class _SkeletonBoxState extends State<SkeletonBox>
+    with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 900),

@@ -33,6 +33,9 @@ class NavigationController extends GetxController {
 
   bool get isActive => state.value != NavigationState.idle;
   bool get canStart => _simulator?.animator.isValid ?? false;
+  double get currentSpeedMps => state.value == NavigationState.running
+      ? (_simulator?.baseSpeedMps ?? 0) * (_simulator?.multiplier ?? 1)
+      : 0;
 
   @override
   void onInit() {
@@ -76,7 +79,8 @@ class NavigationController extends GetxController {
     _publish();
   }
 
-  void togglePause() => state.value == NavigationState.running ? pause() : resume();
+  void togglePause() =>
+      state.value == NavigationState.running ? pause() : resume();
 
   void reset() {
     _simulator?.reset();
@@ -109,7 +113,9 @@ class NavigationController extends GetxController {
 
   double _speedFor(RoutePath path) {
     final speed = path.distanceMeters / path.durationSeconds;
-    return speed.isFinite && speed > 0 ? speed.clamp(1.0, 60.0) : fallbackSpeedMps;
+    return speed.isFinite && speed > 0
+        ? speed.clamp(1.0, 60.0)
+        : fallbackSpeedMps;
   }
 
   void _startTicker() {
@@ -151,8 +157,9 @@ class NavigationController extends GetxController {
     state.value = simulator.state;
     carPosition.value = sample.position;
     carBearing.value = simulator.bearing;
-    travelledPoints.value =
-        simulator.travelledMeters > 0 ? simulator.animator.travelledPoints(sample) : const [];
+    travelledPoints.value = simulator.travelledMeters > 0
+        ? simulator.animator.travelledPoints(sample)
+        : const [];
     remainingMeters.value = simulator.remainingMeters;
     remainingSeconds.value = simulator.remainingSeconds;
     totalMeters.value = simulator.totalMeters;

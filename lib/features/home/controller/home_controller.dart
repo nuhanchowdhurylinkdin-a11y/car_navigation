@@ -8,6 +8,7 @@ import 'package:latlong2/latlong.dart';
 
 import '../../../core/network/reporting_http_client.dart';
 import '../../../core/utils/constants/map_constants.dart';
+import '../../device/esp32_server_service.dart';
 import '../../directions/controller/route_controller.dart';
 import '../../directions/model/route_path.dart';
 import '../../location/controller/location_controller.dart';
@@ -16,7 +17,7 @@ import '../../navigation/controller/navigation_controller.dart';
 import '../../navigation/logic/navigation_simulator.dart';
 
 class HomeController extends GetxController {
-  HomeController(this.location, this.route, this.navigation);
+  HomeController(this.location, this.route, this.navigation, this.esp32);
 
   static const double userZoom = 16;
   static const double carZoom = 17;
@@ -25,8 +26,10 @@ class HomeController extends GetxController {
   final LocationController location;
   final RouteController route;
   final NavigationController navigation;
+  final Esp32ServerService esp32;
   final mapController = MapController();
   final isFollowingCar = true.obs;
+  final allowExitPop = false.obs;
 
   final tilesUnavailable = false.obs;
 
@@ -47,6 +50,7 @@ class HomeController extends GetxController {
   Worker? _routeWorker;
   Worker? _carWorker;
   Worker? _navStateWorker;
+  Timer? _exitPopTimer;
   bool _centeredOnUser = false;
   NavigationState _lastNavState = NavigationState.idle;
 
@@ -60,14 +64,30 @@ class HomeController extends GetxController {
       mapController.move(fix.latLng, userZoom);
     });
     _routeWorker = ever<RoutePath?>(route.path, (path) {
+      esp32.updateRoute(path);
       if (path == null || isClosed) return;
       fitRoute(path);
     });
     _carWorker = ever<LatLng?>(navigation.carPosition, (car) {
-      if (car == null || !navigation.isActive || !isFollowingCar.value || isClosed) return;
+      if (car == null) return;
+      esp32.updatePosition(
+        car,
+        navigation.carBearing.value,
+        navigation.currentSpeedMps,
+      );
+      if (!navigation.isActive || !isFollowingCar.value || isClosed) return;
       mapController.move(car, mapController.camera.zoom);
     });
-    _navStateWorker = ever<NavigationState>(navigation.state, _onNavigationState);
+    _navStateWorker = ever<NavigationState>(
+      navigation.state,
+      _onNavigationState,
+    );
+    esp32.updateRoute(route.path.value);
+    esp32.updatePosition(
+      navigation.carPosition.value,
+      navigation.carBearing.value,
+      navigation.currentSpeedMps,
+    );
   }
 
   @override
@@ -80,6 +100,8 @@ class HomeController extends GetxController {
     _carWorker = null;
     _navStateWorker?.dispose();
     _navStateWorker = null;
+    _exitPopTimer?.cancel();
+    _exitPopTimer = null;
     mapController.dispose();
     _tileHttpClient.close();
     _tileReset.close();
@@ -123,11 +145,17 @@ class HomeController extends GetxController {
 
   void _onNavigationState(NavigationState state) {
     if (isClosed) return;
+    esp32.updatePosition(
+      navigation.carPosition.value,
+      navigation.carBearing.value,
+      navigation.currentSpeedMps,
+    );
     final previous = _lastNavState;
     _lastNavState = state;
     if (previous == NavigationState.idle && state == NavigationState.running) {
       recenterOnCar();
-    } else if (state == NavigationState.idle && previous != NavigationState.idle) {
+    } else if (state == NavigationState.idle &&
+        previous != NavigationState.idle) {
       isFollowingCar.value = true;
       final path = route.path.value;
       if (path != null) fitRoute(path);
@@ -151,9 +179,60 @@ class HomeController extends GetxController {
     location.useMyLocation();
   }
 
+  bool get hasBackStep =>
+      navigation.isActive ||
+      route.status.value != RouteStatus.idle ||
+      route.destination.value != null ||
+      route.manualMode.value ||
+      location.status.value == LocationStatus.requestingPermission ||
+      location.status.value == LocationStatus.locating ||
+      (location.status.value == LocationStatus.ready && location.hasLocation);
+
+  /// Handles Android/system back as a step back through the setup flow.
+  bool handleBack() {
+    if (navigation.isActive) return true;
+
+    final routeStatus = route.status.value;
+    if (routeStatus != RouteStatus.idle || route.destination.value != null) {
+      route.clearDestination();
+      return true;
+    }
+
+    if (route.manualMode.value) {
+      route.exitManualMode();
+      location.returnToSetup();
+      return true;
+    }
+
+    if (location.status.value == LocationStatus.requestingPermission ||
+        location.status.value == LocationStatus.locating) {
+      location.cancelLocationRequest();
+      return true;
+    }
+
+    if (location.status.value == LocationStatus.ready && location.hasLocation) {
+      location.returnToSetup();
+      return true;
+    }
+
+    return false;
+  }
+
+  void armExitOnNextBack() {
+    _exitPopTimer?.cancel();
+    allowExitPop.value = true;
+    _exitPopTimer = Timer(const Duration(seconds: 2), () {
+      if (!isClosed) allowExitPop.value = false;
+    });
+  }
+
   void _zoomBy(double delta) {
+    esp32.adjustDisplayZoom(delta > 0 ? 1 : -1);
     final camera = mapController.camera;
-    final zoom = (camera.zoom + delta).clamp(MapConstants.minZoom, MapConstants.maxZoom);
+    final zoom = (camera.zoom + delta).clamp(
+      MapConstants.minZoom,
+      MapConstants.maxZoom,
+    );
     mapController.move(camera.center, zoom.toDouble());
   }
 
