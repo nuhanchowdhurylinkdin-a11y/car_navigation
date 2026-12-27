@@ -38,6 +38,8 @@ class Esp32ServerService extends GetxService {
   LatLng? _roadFetchCenter;
   bool _roadFetchInFlight = false;
   String? _latestPosition;
+  bool _darkTheme = false;
+  int _displayZoomLevel = 0;
   Timer? _positionTimer;
   int _routeGeneration = 0;
 
@@ -88,6 +90,24 @@ class Esp32ServerService extends GetxService {
     _broadcastMap();
     unawaited(_loadNearbyRoads(generation));
     _broadcastPosition();
+  }
+
+  void updateTheme(bool dark) {
+    if (_darkTheme == dark) return;
+    _darkTheme = dark;
+    for (final socket in _clients.toList()) {
+      _writeTheme(socket);
+    }
+  }
+
+  void adjustDisplayZoom(int direction) {
+    if (direction == 0) return;
+    final next = (_displayZoomLevel + direction).clamp(-4, 4).toInt();
+    if (next == _displayZoomLevel) return;
+    _displayZoomLevel = next;
+    for (final socket in _clients.toList()) {
+      _writeDisplayZoom(socket);
+    }
   }
 
   List<String> _buildMapSnapshot() {
@@ -149,7 +169,12 @@ class Esp32ServerService extends GetxService {
       final candidates =
           <
             int,
-            ({int roadClass, double distanceMeters, List<LatLng> points})
+            ({
+              int roadClass,
+              double distanceMeters,
+              int sector,
+              List<LatLng> points,
+            })
           >{};
       const majorRoads = {
         'motorway',
@@ -181,8 +206,21 @@ class Esp32ServerService extends GetxService {
             )
             .toList(growable: false);
         if (geometry.length < 2) continue;
+        final meanLatitude =
+            geometry.map((point) => point.latitude).reduce((a, b) => a + b) /
+            geometry.length;
+        final meanLongitude =
+            geometry.map((point) => point.longitude).reduce((a, b) => a + b) /
+            geometry.length;
+        final dx =
+            (meanLongitude - center.longitude) *
+            111320.0 *
+            math.cos(center.latitude * math.pi / 180);
+        final dy = (meanLatitude - center.latitude) * 110540.0;
+        final sector = (dx >= 0 ? 1 : 0) + (dy >= 0 ? 2 : 0);
         candidates[element['id'] as int] = (
           roadClass: majorRoads.contains(highway) ? 2 : 1,
+          sector: sector,
           distanceMeters: geometry
               .map((point) => _distanceMeters(center, point))
               .reduce(math.min),
@@ -193,35 +231,41 @@ class Esp32ServerService extends GetxService {
       final roads = candidates.values.toList()
         ..sort((a, b) => a.distanceMeters.compareTo(b.distanceMeters));
       final lines = <String>[];
-      var majorLineCount = 0;
-      var minorLineCount = 0;
-      const majorLineLimit = 8;
-      const minorLineLimit = _maxRoadLines - majorLineLimit;
+      final roadsBySector = List.generate(
+        4,
+        (_) =>
+            <
+              ({
+                int roadClass,
+                double distanceMeters,
+                int sector,
+                List<LatLng> points,
+              })
+            >[],
+      );
       for (final road in roads) {
-        final roadPoints = _sample(road.points, 24);
-        for (var start = 0; start < roadPoints.length - 1; start += 11) {
-          final isMajor = road.roadClass == 2;
-          if ((isMajor && majorLineCount >= majorLineLimit) ||
-              (!isMajor && minorLineCount >= minorLineLimit)) {
-            break;
+        roadsBySector[road.sector].add(road);
+      }
+      for (var rank = 0; rank < 3 && lines.length < _maxRoadLines; rank++) {
+        for (var sector = 0; sector < roadsBySector.length; sector++) {
+          final sectorRoads = roadsBySector[sector];
+          if (rank >= sectorRoads.length) continue;
+          final road = sectorRoads[rank];
+          final roadPoints = _sample(road.points, 23);
+          for (var start = 0; start < roadPoints.length - 1; start += 11) {
+            if (lines.length >= _maxRoadLines) break;
+            final end = math.min(start + 12, roadPoints.length);
+            final fields = <String>['R', '${road.roadClass}'];
+            for (final point in roadPoints.sublist(start, end)) {
+              final local = _toLocal(point);
+              fields
+                ..add(local.x.toStringAsFixed(1))
+                ..add(local.y.toStringAsFixed(1));
+            }
+            lines.add(fields.join(','));
+            if (end == roadPoints.length) break;
           }
-          final end = math.min(start + 12, roadPoints.length);
-          final fields = <String>['R', '${road.roadClass}'];
-          for (final point in roadPoints.sublist(start, end)) {
-            final local = _toLocal(point);
-            fields
-              ..add(local.x.toStringAsFixed(1))
-              ..add(local.y.toStringAsFixed(1));
-          }
-          lines.add(fields.join(','));
-          if (isMajor) {
-            majorLineCount++;
-          } else {
-            minorLineCount++;
-          }
-          if (end == roadPoints.length) break;
         }
-        if (lines.length >= _maxRoadLines) break;
       }
       if (generation != _routeGeneration) return;
       _roadLines = lines;
@@ -247,14 +291,19 @@ class Esp32ServerService extends GetxService {
     }
   }
 
-  void updatePosition(LatLng? position, double headingDegrees) {
+  void updatePosition(
+    LatLng? position,
+    double headingDegrees,
+    double speedMps,
+  ) {
     if (position == null || _origin == null) return;
     _latestCarPosition = position;
     final local = _toLocal(position);
     final heading = (headingDegrees % 360 + 360) % 360;
     _latestPosition =
         'P,${local.x.toStringAsFixed(1)},'
-        '${local.y.toStringAsFixed(1)},${heading.toStringAsFixed(1)}';
+        '${local.y.toStringAsFixed(1)},${heading.toStringAsFixed(1)},'
+        '${speedMps.toStringAsFixed(1)}';
     _positionTimer ??= Timer(_positionInterval, () {
       _positionTimer = null;
       _broadcastPosition();
@@ -295,6 +344,8 @@ class Esp32ServerService extends GetxService {
           final reply = rawReply.trim();
           if (reply == 'HELLO,1') {
             mapStatus.value = 'Sending current map to ESP32';
+            _writeTheme(socket);
+            _writeDisplayZoom(socket);
             _writeLines(socket, _buildMapSnapshot());
             _writePosition(socket);
           }
@@ -309,8 +360,6 @@ class Esp32ServerService extends GetxService {
       onDone: () => _drop(socket),
       cancelOnError: true,
     );
-    _writeLines(socket, _buildMapSnapshot());
-    _writePosition(socket);
   }
 
   void _drop(Socket socket) {
@@ -337,6 +386,14 @@ class Esp32ServerService extends GetxService {
     final position = _latestPosition;
     if (position == null) return;
     socket.write('$position\n');
+  }
+
+  void _writeTheme(Socket socket) {
+    socket.write(_darkTheme ? 'C,D\n' : 'C,L\n');
+  }
+
+  void _writeDisplayZoom(Socket socket) {
+    socket.write('Z,$_displayZoomLevel\n');
   }
 
   void _writeLines(Socket socket, List<String> lines) {

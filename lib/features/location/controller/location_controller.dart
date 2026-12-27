@@ -36,10 +36,30 @@ class LocationController extends GetxController {
   StreamSubscription<GeoPosition>? _positionSub;
   AppLifecycleListener? _lifecycle;
   bool _busy = false;
+  int _requestId = 0;
 
   bool _awaitingSettings = false;
 
   bool get hasLocation => position.value != null;
+
+  /// Stops an in-flight location request and returns to the initial setup card.
+  void cancelLocationRequest() {
+    if (status.value != LocationStatus.requestingPermission &&
+        status.value != LocationStatus.locating) {
+      return;
+    }
+    _requestId++;
+    _busy = false;
+    errorMessage.value = null;
+    _setStatus(LocationStatus.idle);
+  }
+
+  /// Restores the location setup sheet while keeping the last known fix.
+  void returnToSetup() {
+    if (status.value == LocationStatus.ready) {
+      _setStatus(LocationStatus.idle);
+    }
+  }
 
   @override
   void onInit() {
@@ -61,17 +81,20 @@ class LocationController extends GetxController {
   Future<void> useMyLocation() async {
     if (_busy) return;
     _busy = true;
+    final requestId = ++_requestId;
     errorMessage.value = null;
     try {
       if (!await _service.isServiceEnabled()) {
         throw const LocationServiceDisabledException();
       }
+      if (!_isCurrent(requestId)) return;
 
       var permission = await _service.checkPermission();
       if (permission != LocationPermissionStatus.granted) {
         _setStatus(LocationStatus.requestingPermission);
         permission = await _service.requestPermission();
       }
+      if (!_isCurrent(requestId)) return;
       if (permission == LocationPermissionStatus.denied) {
         throw const PermissionDeniedException();
       }
@@ -81,14 +104,14 @@ class LocationController extends GetxController {
 
       _setStatus(LocationStatus.locating);
       final fix = await _service.getCurrentLocation(timeout: fixTimeout);
-      if (isClosed) return;
+      if (!_isCurrent(requestId)) return;
       position.value = fix;
       _setStatus(LocationStatus.ready);
       _startTracking();
     } on LocationException catch (e) {
-      _handleError(e);
+      if (_isCurrent(requestId)) _handleError(e);
     } finally {
-      _busy = false;
+      if (_isCurrent(requestId)) _busy = false;
     }
   }
 
@@ -108,7 +131,10 @@ class LocationController extends GetxController {
       (fix) {
         if (isClosed) return;
         position.value = fix;
-        if (status.value != LocationStatus.ready) _setStatus(LocationStatus.ready);
+        if (status.value == LocationStatus.locating ||
+            status.value == LocationStatus.requestingPermission) {
+          _setStatus(LocationStatus.ready);
+        }
       },
       onError: (Object e) {
         _stopTracking();
@@ -157,4 +183,6 @@ class LocationController extends GetxController {
   void _setStatus(LocationStatus value) {
     if (!isClosed) status.value = value;
   }
+
+  bool _isCurrent(int requestId) => requestId == _requestId && !isClosed;
 }
