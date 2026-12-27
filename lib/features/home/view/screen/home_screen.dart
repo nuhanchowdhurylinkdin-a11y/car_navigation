@@ -27,79 +27,95 @@ class HomeScreen extends GetView<HomeController> {
     final location = controller.location;
     final route = controller.route;
     final navigation = controller.navigation;
+    controller.esp32.updateTheme(
+      Theme.of(context).brightness == Brightness.dark,
+    );
 
-    return Scaffold(
-      body: Stack(
-        children: [
-          Obx(
-            () => MapView(
-              mapController: controller.mapController,
-              tileProvider: controller.tileProvider,
-              tileReset: controller.tileReset,
-              userPosition: location.position.value,
-              destination: route.destination.value,
-              manualStart: route.manualStart.value,
-              routePoints: route.path.value?.points ?? const [],
-              showPendingLine: route.status.value == RouteStatus.loading,
-              onLongPress: navigation.isActive ? null : route.onMapLongPress,
-              onUserGesture: controller.onMapGesture,
-              routeOverlay: Obx(_travelledLayer),
-              topOverlay: Obx(_topOverlay),
-            ),
-          ),
-          Align(
-            alignment: Alignment.topCenter,
-            child: SafeArea(
-              child: Obx(() {
-                final hint = _hintText();
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (controller.tilesUnavailable.value)
-                      const MapHint(
-                        text: 'Map tiles unavailable — check your internet connection',
-                        icon: Icons.wifi_off_rounded,
-                        color: AppColors.warning,
-                      ),
-                    if (hint != null) MapHint(text: hint),
-                  ],
-                );
-              }),
-            ),
-          ),
-          Align(
-            alignment: Alignment.bottomCenter,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Obx(
-                  () => MapControls(
-                    onZoomIn: controller.zoomIn,
-                    onZoomOut: controller.zoomOut,
-                    onMyLocation: controller.onMyLocationPressed,
-                    hasLocation: location.hasLocation,
-                  ),
+    return Obx(
+      () => PopScope(
+        canPop: !controller.hasBackStep && controller.allowExitPop.value,
+        onPopInvokedWithResult: (didPop, result) {
+          if (!didPop && !controller.handleBack()) {
+            controller.armExitOnNextBack();
+          }
+        },
+        child: Scaffold(
+          body: Stack(
+            children: [
+              Obx(
+                () => MapView(
+                  mapController: controller.mapController,
+                  tileProvider: controller.tileProvider,
+                  tileReset: controller.tileReset,
+                  userPosition: location.position.value,
+                  destination: route.destination.value,
+                  manualStart: route.manualStart.value,
+                  routePoints: route.path.value?.points ?? const [],
+                  showPendingLine: route.status.value == RouteStatus.loading,
+                  onLongPress: navigation.isActive
+                      ? null
+                      : route.onMapLongPress,
+                  onUserGesture: controller.onMapGesture,
+                  routeOverlay: Obx(_travelledLayer),
+                  topOverlay: Obx(_topOverlay),
                 ),
-                Obx(
-                  () =>
-                      navigation.isActive &&
-                          navigation.state.value != NavigationState.finished &&
-                          !controller.isFollowingCar.value
-                      ? Center(
-                          child: RecenterButton(
-                            onPressed: controller.recenterOnCar,
+              ),
+              Align(
+                alignment: Alignment.topCenter,
+                child: SafeArea(
+                  child: Obx(() {
+                    final hint = _hintText();
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (controller.tilesUnavailable.value)
+                          const MapHint(
+                            text: 'Map tiles unavailable — check your internet connection',
+                            icon: Icons.wifi_off_rounded,
+                            color: AppColors.warning,
                           ),
-                        )
-                      : const SizedBox.shrink(),
+                        if (hint != null) MapHint(text: hint),
+                      ],
+                    );
+                  }),
                 ),
-                // Outside the map so the bottom sheet never hides the OSM credit.
-                const OsmAttribution(),
-                Obx(_bottomSheet),
-              ],
-            ),
+              ),
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Obx(
+                      () => MapControls(
+                        onZoomIn: controller.zoomIn,
+                        onZoomOut: controller.zoomOut,
+                        onMyLocation: controller.onMyLocationPressed,
+                        hasLocation: location.hasLocation,
+                      ),
+                    ),
+                    Obx(
+                      () =>
+                          navigation.isActive &&
+                              navigation.state.value !=
+                                  NavigationState.finished &&
+                              !controller.isFollowingCar.value
+                          ? Center(
+                              child: RecenterButton(
+                                onPressed: controller.recenterOnCar,
+                              ),
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                    // Outside the map so the bottom sheet never hides the OSM credit.
+                    const OsmAttribution(),
+                    Obx(_bottomSheet),
+                  ],
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -233,6 +249,7 @@ class HomeScreen extends GetView<HomeController> {
               start: route.manualStart.value,
               onChangeStart: route.changeManualStart,
               onUseMyLocation: controller.useMyLocationInstead,
+              onBack: controller.handleBack,
             );
     }
 
@@ -243,6 +260,7 @@ class HomeScreen extends GetView<HomeController> {
         onOpenAppSettings: location.openAppSettings,
         onOpenLocationSettings: location.openLocationSettings,
         onPickStartOnMap: route.enterManualMode,
+        onBack: controller.handleBack,
       );
     }
 
