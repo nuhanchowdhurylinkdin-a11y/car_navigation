@@ -1,8 +1,14 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:get/get.dart';
+import 'package:image/image.dart' as img;
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 
@@ -28,6 +34,7 @@ class HomeController extends GetxController {
   final NavigationController navigation;
   final Esp32ServerService esp32;
   final mapController = MapController();
+  final mapFrameBoundaryKey = GlobalKey();
   final isFollowingCar = true.obs;
   final allowExitPop = false.obs;
 
@@ -57,6 +64,7 @@ class HomeController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    esp32.setMapFrameCapture(captureEsp32MapFrame);
     // Only jump to the user on the first fix, so later updates don't fight the user panning.
     _firstFixWorker = ever<GeoPosition?>(location.position, (fix) {
       if (fix == null || _centeredOnUser || isClosed) return;
@@ -108,6 +116,67 @@ class HomeController extends GetxController {
     super.onClose();
   }
 
+  Future<Esp32CapturedFrame?> captureEsp32MapFrame() async {
+    await SchedulerBinding.instance.endOfFrame;
+    final renderObject = mapFrameBoundaryKey.currentContext?.findRenderObject();
+    if (renderObject is! RenderRepaintBoundary || !renderObject.hasSize) {
+      return null;
+    }
+    if (renderObject.debugNeedsPaint) {
+      await SchedulerBinding.instance.endOfFrame;
+      if (renderObject.debugNeedsPaint) return null;
+    }
+
+    const frameWidth = 240;
+    const frameHeight = 280;
+    const esp32CarScreenY = frameHeight * 0.72;
+    const esp32MapScale = 1.2;
+    final sourceImage = await renderObject.toImage(pixelRatio: 1);
+    try {
+      final car = navigation.carPosition.value;
+      final mapCenter = car ?? mapController.camera.center;
+      final carOffset = mapController.camera.latLngToScreenOffset(mapCenter);
+      final headingRadians = navigation.carBearing.value * math.pi / 180.0;
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder)
+        ..drawColor(const ui.Color(0xFFF5F3EE), ui.BlendMode.src);
+      canvas
+        ..translate(frameWidth / 2, esp32CarScreenY)
+        ..scale(esp32MapScale)
+        ..rotate(-headingRadians)
+        ..drawImage(
+          sourceImage,
+          ui.Offset(-carOffset.dx, -carOffset.dy),
+          ui.Paint()..filterQuality = ui.FilterQuality.medium,
+        );
+      final picture = recorder.endRecording();
+      final croppedImage = await picture.toImage(frameWidth, frameHeight);
+      picture.dispose();
+      try {
+        final raw = await croppedImage.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        );
+        if (raw == null) return null;
+        final rgba = raw.buffer.asUint8List(
+          raw.offsetInBytes,
+          raw.lengthInBytes,
+        );
+        final resolution = esp32.displayConfig.value.resolution;
+        final encodeTimer = Stopwatch()..start();
+        final jpeg = resolution == Esp32ImageResolution.low
+            ? await compute(_encodeEsp32LowJpeg, rgba)
+            : await compute(_encodeEsp32HighJpeg, rgba);
+        encodeTimer.stop();
+        if (jpeg == null) return null;
+        return Esp32CapturedFrame(jpeg, encodeTimer.elapsedMilliseconds);
+      } finally {
+        croppedImage.dispose();
+      }
+    } finally {
+      sourceImage.dispose();
+    }
+  }
+
   void recenterOnUser() {
     final fix = location.position.value;
     if (fix != null) mapController.move(fix.latLng, userZoom);
@@ -154,8 +223,10 @@ class HomeController extends GetxController {
     _lastNavState = state;
     if (previous == NavigationState.idle && state == NavigationState.running) {
       recenterOnCar();
+      esp32.refreshDisplay();
     } else if (state == NavigationState.idle &&
         previous != NavigationState.idle) {
+      esp32.stopImageStream();
       isFollowingCar.value = true;
       final path = route.path.value;
       if (path != null) fitRoute(path);
@@ -246,4 +317,36 @@ class HomeController extends GetxController {
       ),
     );
   }
+}
+
+Uint8List? _encodeEsp32LowJpeg(Uint8List rgba) =>
+    _encodeEsp32JpegFrame(rgba, 120, 140);
+
+Uint8List? _encodeEsp32HighJpeg(Uint8List rgba) =>
+    _encodeEsp32JpegFrame(rgba, 160, 186);
+
+Uint8List? _encodeEsp32JpegFrame(Uint8List rgba, int width, int height) {
+  final logicalImage = img.Image.fromBytes(
+    width: 240,
+    height: 280,
+    bytes: rgba.buffer,
+    bytesOffset: rgba.offsetInBytes,
+    numChannels: 4,
+    order: img.ChannelOrder.rgba,
+  );
+  final outputImage = img.copyResize(
+    logicalImage,
+    width: width,
+    height: height,
+    interpolation: img.Interpolation.average,
+  );
+  for (final quality in const [65, 55, 45, 35, 25, 15]) {
+    final jpeg = img.encodeJpg(
+      outputImage,
+      quality: quality,
+      chroma: img.JpegChroma.yuv444,
+    );
+    if (jpeg.length <= Esp32ServerService.maxJpegFrameBytes) return jpeg;
+  }
+  return null;
 }

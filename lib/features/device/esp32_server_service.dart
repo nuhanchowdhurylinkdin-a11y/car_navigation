@@ -3,11 +3,55 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../directions/model/route_path.dart';
+
+class Esp32CapturedFrame {
+  const Esp32CapturedFrame(this.jpeg, this.encodeMs);
+
+  final Uint8List jpeg;
+  final int encodeMs;
+}
+
+enum Esp32RenderMode { image, vector }
+
+enum Esp32Vehicle { car, bike }
+
+enum Esp32ImageResolution {
+  low(120, 140),
+  high(160, 186);
+
+  const Esp32ImageResolution(this.width, this.height);
+  final int width;
+  final int height;
+}
+
+class Esp32DisplayConfig {
+  const Esp32DisplayConfig({
+    this.mode = Esp32RenderMode.image,
+    this.vehicle = Esp32Vehicle.car,
+    this.resolution = Esp32ImageResolution.low,
+  });
+
+  final Esp32RenderMode mode;
+  final Esp32Vehicle vehicle;
+  final Esp32ImageResolution resolution;
+
+  Esp32DisplayConfig copyWith({
+    Esp32RenderMode? mode,
+    Esp32Vehicle? vehicle,
+    Esp32ImageResolution? resolution,
+  }) => Esp32DisplayConfig(
+    mode: mode ?? this.mode,
+    vehicle: vehicle ?? this.vehicle,
+    resolution: resolution ?? this.resolution,
+  );
+}
 
 /// Phone-side TCP server for the ESP32 display prototype.
 ///
@@ -20,7 +64,13 @@ class Esp32ServerService extends GetxService {
   static const int _pointsPerMessage = 12;
   static const int _maxRoadLines = 24;
   static const int _roadRadiusMeters = 400;
-  static const Duration _positionInterval = Duration(milliseconds: 200);
+  static const Duration _positionInterval = Duration(milliseconds: 40);
+  static const Duration _imageFrameInterval = Duration(milliseconds: 40);
+  static const Duration _imageAckTimeout = Duration(seconds: 2);
+  static const Duration _imageErrorDrainDelay = Duration(milliseconds: 250);
+  static const Duration _minRoadFetchInterval = Duration(seconds: 8);
+  static const int maxJpegFrameBytes = 24576;
+  static const int _base64ChunkLength = 512;
 
   Esp32ServerService({http.Client? client}) : _client = client ?? http.Client();
 
@@ -28,26 +78,70 @@ class Esp32ServerService extends GetxService {
   final connected = false.obs;
   final status = 'Starting TCP server'.obs;
   final mapStatus = 'No route sent'.obs;
+  final displayConfig = const Esp32DisplayConfig().obs;
 
   ServerSocket? _server;
   final Set<Socket> _clients = <Socket>{};
+  final Set<Socket> _imageClients = <Socket>{};
+  final Set<Socket> _configuredV2Clients = <Socket>{};
+  final Map<Socket, int> _awaitingImageFrameAck = <Socket, int>{};
+  final Map<Socket, Timer> _imageAckTimers = <Socket, Timer>{};
+  final Map<Socket, DateTime> _imageFrameSentAt = <Socket, DateTime>{};
+  final Map<Socket, int> _imageFrameEncodeMs = <Socket, int>{};
+  final Map<Socket, int> _imageFrameSizes = <Socket, int>{};
   RoutePath? _route;
   List<String> _roadLines = const [];
   LatLng? _origin;
   LatLng? _latestCarPosition;
   LatLng? _roadFetchCenter;
   bool _roadFetchInFlight = false;
+  DateTime? _lastRoadFetchAt;
   String? _latestPosition;
   bool _darkTheme = false;
   int _displayZoomLevel = 0;
   Timer? _positionTimer;
+  Timer? _imageFrameTimer;
+  Timer? _imageMetricsTimer;
   int _routeGeneration = 0;
+  int _frameSequence = 0;
+  DateTime? _lastFrameSentAt;
+  DateTime? _retryNotBefore;
+  bool _frameCaptureInFlight = false;
+  bool _frameRequestedWhileBusy = false;
+  int _imageSession = 0;
+  Future<Esp32CapturedFrame?> Function()? _captureMapFrame;
+  Future<void>? _configurationReady;
+  int _metricsFrames = 0;
+  int _metricsEncodeMs = 0;
+  int _metricsSendToOkMs = 0;
+  int _metricsJpegBytes = 0;
 
   @override
   void onInit() {
     super.onInit();
+    _configurationReady = _loadDisplayConfig();
     start();
   }
+
+  Future<void> _loadDisplayConfig() async {
+    final preferences = await SharedPreferences.getInstance();
+    final mode = preferences.getString('esp32_render_mode') == 'vector'
+        ? Esp32RenderMode.vector
+        : Esp32RenderMode.image;
+    final vehicle = preferences.getString('esp32_vehicle') == 'bike'
+        ? Esp32Vehicle.bike
+        : Esp32Vehicle.car;
+    final resolution = preferences.getString('esp32_resolution') == 'high'
+        ? Esp32ImageResolution.high
+        : Esp32ImageResolution.low;
+    displayConfig.value = Esp32DisplayConfig(
+      mode: mode,
+      vehicle: vehicle,
+      resolution: resolution,
+    );
+  }
+
+  Future<void> waitForConfig() => _configurationReady ?? Future.value();
 
   Future<void> start() async {
     try {
@@ -71,10 +165,12 @@ class Esp32ServerService extends GetxService {
 
   void updateRoute(RoutePath? route) {
     final generation = ++_routeGeneration;
+    _invalidatePendingCapture();
     _route = route;
     _roadLines = const [];
     _roadFetchCenter = null;
     _roadFetchInFlight = false;
+    _lastRoadFetchAt = null;
     if (route == null || route.points.length < 2) {
       _origin = null;
       _latestCarPosition = null;
@@ -88,15 +184,112 @@ class Esp32ServerService extends GetxService {
     _latestPosition = null;
     mapStatus.value = 'Preparing route for ESP32';
     _broadcastMap();
-    unawaited(_loadNearbyRoads(generation));
+    if (_captureMapFrame == null ||
+        displayConfig.value.mode == Esp32RenderMode.vector) {
+      unawaited(_loadNearbyRoads(generation));
+    }
     _broadcastPosition();
+  }
+
+  void setMapFrameCapture(Future<Esp32CapturedFrame?> Function() capture) {
+    _captureMapFrame = capture;
+    _scheduleImageFrame();
+  }
+
+  Future<void> setDisplayConfig(Esp32DisplayConfig config) async {
+    final previous = displayConfig.value;
+    if (previous.mode == config.mode &&
+        previous.vehicle == config.vehicle &&
+        previous.resolution == config.resolution) {
+      return;
+    }
+    displayConfig.value = config;
+    _invalidatePendingCapture();
+    _configuredV2Clients.clear();
+    _clearImageFrameState();
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setString(
+      'esp32_render_mode',
+      config.mode == Esp32RenderMode.image ? 'image' : 'vector',
+    );
+    await preferences.setString(
+      'esp32_vehicle',
+      config.vehicle == Esp32Vehicle.car ? 'car' : 'bike',
+    );
+    await preferences.setString(
+      'esp32_resolution',
+      config.resolution == Esp32ImageResolution.high ? 'high' : 'low',
+    );
+    for (final socket in _imageClients.toList()) {
+      await _sendConfigAndRefresh(socket);
+    }
+  }
+
+  Future<void> _sendConfigAndRefresh(Socket socket) async {
+    if (!_imageClients.contains(socket)) return;
+    _configuredV2Clients.remove(socket);
+    final config = displayConfig.value;
+    final mode = config.mode == Esp32RenderMode.image ? 'I' : 'V';
+    final width = config.resolution.width;
+    final vehicle = config.vehicle == Esp32Vehicle.car ? 'C' : 'B';
+    final theme = _darkTheme ? 'D' : 'L';
+    // No flush() anywhere on this socket: while a flush is pending, Dart throws
+    // StateError on every write()/add(), so position updates would be lost.
+    socket.add(utf8.encode('CFG,$mode,$width,$vehicle,$theme\n'));
+    if (!_imageClients.contains(socket)) return;
+    _configuredV2Clients.add(socket);
+    if (config.mode == Esp32RenderMode.image) {
+      _scheduleImageFrame();
+      if (_imageMetricsTimer == null) _startImageMetrics();
+    } else {
+      if (_route != null && _roadLines.isEmpty && !_roadFetchInFlight) {
+        unawaited(_loadNearbyRoads(_routeGeneration));
+      }
+      if (_route == null || _route!.points.length < 2) {
+        socket.add(utf8.encode('X\n'));
+      } else {
+        await _sendVectorSnapshot(socket);
+      }
+    }
+  }
+
+  Future<void> _sendVectorSnapshot(Socket socket) async {
+    if (!_imageClients.contains(socket) ||
+        !_configuredV2Clients.contains(socket) ||
+        displayConfig.value.mode != Esp32RenderMode.vector ||
+        _route == null ||
+        _route!.points.length < 2) {
+      return;
+    }
+    final lines = _buildMapSnapshot();
+    final position = _latestPosition;
+    if (position != null) lines.insert(1, position);
+    socket.add(utf8.encode('${lines.join('\n')}\n'));
+  }
+
+  void refreshDisplay() {
+    for (final socket in _imageClients.toList()) {
+      if (displayConfig.value.mode == Esp32RenderMode.image) {
+        _scheduleImageFrame();
+      } else {
+        unawaited(_sendVectorSnapshot(socket));
+      }
+    }
   }
 
   void updateTheme(bool dark) {
     if (_darkTheme == dark) return;
     _darkTheme = dark;
     for (final socket in _clients.toList()) {
-      _writeTheme(socket);
+      if (_imageClients.contains(socket)) {
+        if (displayConfig.value.mode == Esp32RenderMode.image) {
+          _scheduleImageFrame();
+        } else {
+          unawaited(_sendConfigAndRefresh(socket));
+        }
+      } else {
+        _writeTheme(socket);
+      }
     }
   }
 
@@ -105,9 +298,73 @@ class Esp32ServerService extends GetxService {
     final next = (_displayZoomLevel + direction).clamp(-4, 4).toInt();
     if (next == _displayZoomLevel) return;
     _displayZoomLevel = next;
-    for (final socket in _clients.toList()) {
-      _writeDisplayZoom(socket);
+    if (_imageClients.isNotEmpty) {
+      for (final socket in _imageClients.toList()) {
+        if (!_configuredV2Clients.contains(socket)) continue;
+        if (displayConfig.value.mode == Esp32RenderMode.image) {
+          _scheduleImageFrame();
+        } else {
+          socket.write('Z,$_displayZoomLevel\n');
+        }
+      }
     }
+    for (final socket in _clients.toList()) {
+      if (!_imageClients.contains(socket)) _writeDisplayZoom(socket);
+    }
+  }
+
+  void _invalidatePendingCapture() {
+    _imageSession++;
+    _imageFrameTimer?.cancel();
+    _imageFrameTimer = null;
+    _retryNotBefore = null;
+    _frameRequestedWhileBusy = false;
+  }
+
+  void stopImageStream() {
+    _invalidatePendingCapture();
+    _clearImageFrameState();
+    for (final socket in _imageClients.toList()) {
+      socket.write('X\n');
+    }
+  }
+
+  void _clearImageFrameState() {
+    for (final timer in _imageAckTimers.values) {
+      timer.cancel();
+    }
+    _imageAckTimers.clear();
+    _awaitingImageFrameAck.clear();
+    _imageFrameSentAt.clear();
+    _imageFrameEncodeMs.clear();
+    _imageFrameSizes.clear();
+    _imageMetricsTimer?.cancel();
+    _imageMetricsTimer = null;
+  }
+
+  void _startImageMetrics() {
+    _imageMetricsTimer?.cancel();
+    _metricsFrames = 0;
+    _metricsEncodeMs = 0;
+    _metricsSendToOkMs = 0;
+    _metricsJpegBytes = 0;
+    _imageMetricsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final frames = _metricsFrames;
+      final encodeMs = frames == 0 ? 0 : (_metricsEncodeMs / frames).round();
+      final sendToOkMs = frames == 0
+          ? 0
+          : (_metricsSendToOkMs / frames).round();
+      final jpegBytes = frames == 0 ? 0 : (_metricsJpegBytes / frames).round();
+      debugPrint(
+        'ESP32 perf: ${frames.toStringAsFixed(1)} fps, '
+        'encode ${encodeMs}ms, send-to-OK ${sendToOkMs}ms, '
+        'JPEG $jpegBytes bytes',
+      );
+      _metricsFrames = 0;
+      _metricsEncodeMs = 0;
+      _metricsSendToOkMs = 0;
+      _metricsJpegBytes = 0;
+    });
   }
 
   List<String> _buildMapSnapshot() {
@@ -142,6 +399,7 @@ class Esp32ServerService extends GetxService {
     if (center == null) return;
     _roadFetchInFlight = true;
     _roadFetchCenter = center;
+    _lastRoadFetchAt = DateTime.now();
     var loaded = false;
     final query =
         '[out:json][timeout:20];'
@@ -284,11 +542,18 @@ class Esp32ServerService extends GetxService {
         final latest = _latestCarPosition;
         if (loaded &&
             latest != null &&
+            _roadFetchCooledDown &&
             _distanceMeters(center, latest) >= 250) {
           unawaited(_loadNearbyRoads(generation));
         }
       }
     }
+  }
+
+  bool get _roadFetchCooledDown {
+    final last = _lastRoadFetchAt;
+    return last == null ||
+        DateTime.now().difference(last) >= _minRoadFetchInterval;
   }
 
   void updatePosition(
@@ -297,6 +562,11 @@ class Esp32ServerService extends GetxService {
     double speedMps,
   ) {
     if (position == null || _origin == null) return;
+    if (_imageClients.isNotEmpty &&
+        displayConfig.value.mode == Esp32RenderMode.image &&
+        _imageMetricsTimer == null) {
+      _startImageMetrics();
+    }
     _latestCarPosition = position;
     final local = _toLocal(position);
     final heading = (headingDegrees % 360 + 360) % 360;
@@ -308,9 +578,11 @@ class Esp32ServerService extends GetxService {
       _positionTimer = null;
       _broadcastPosition();
     });
+    _scheduleImageFrame();
     final fetchedAt = _roadFetchCenter;
     if (fetchedAt != null &&
         !_roadFetchInFlight &&
+        _roadFetchCooledDown &&
         _distanceMeters(fetchedAt, position) >= 250) {
       unawaited(_loadNearbyRoads(_routeGeneration));
     }
@@ -319,6 +591,12 @@ class Esp32ServerService extends GetxService {
   @override
   void onClose() {
     _positionTimer?.cancel();
+    _imageFrameTimer?.cancel();
+    _imageMetricsTimer?.cancel();
+    for (final timer in _imageAckTimers.values) {
+      timer.cancel();
+    }
+    _imageAckTimers.clear();
     _server?.close();
     _client.close();
     for (final socket in _clients.toList()) {
@@ -344,13 +622,48 @@ class Esp32ServerService extends GetxService {
           final reply = rawReply.trim();
           if (reply == 'HELLO,1') {
             mapStatus.value = 'Sending current map to ESP32';
+            if (_route != null && _roadLines.isEmpty && !_roadFetchInFlight) {
+              unawaited(_loadNearbyRoads(_routeGeneration));
+            }
             _writeTheme(socket);
             _writeDisplayZoom(socket);
             _writeLines(socket, _buildMapSnapshot());
             _writePosition(socket);
+          } else if (reply == 'HELLO,2') {
+            unawaited(_handleV2Hello(socket));
+          } else if (reply.startsWith('OK F,')) {
+            final frameId = int.tryParse(reply.substring('OK F,'.length));
+            if (_awaitingImageFrameAck[socket] == frameId) {
+              _awaitingImageFrameAck.remove(socket);
+              _imageAckTimers.remove(socket)?.cancel();
+              final sentAt = _imageFrameSentAt.remove(socket);
+              final encodeMs = _imageFrameEncodeMs.remove(socket) ?? 0;
+              final jpegBytes = _imageFrameSizes.remove(socket) ?? 0;
+              _retryNotBefore = null;
+              final ackMs = sentAt == null
+                  ? -1
+                  : DateTime.now().difference(sentAt).inMilliseconds;
+              if (ackMs >= 0) {
+                _metricsFrames++;
+                _metricsEncodeMs += encodeMs;
+                _metricsSendToOkMs += ackMs;
+                _metricsJpegBytes += jpegBytes;
+              }
+              mapStatus.value = 'ESP32 map image updated';
+              if (_frameRequestedWhileBusy) _scheduleImageFrame();
+            }
           }
           if (reply.startsWith('ERR:')) {
             mapStatus.value = 'ESP32: $reply';
+            if (_awaitingImageFrameAck.remove(socket) != null) {
+              _imageAckTimers.remove(socket)?.cancel();
+              _imageFrameSentAt.remove(socket);
+              _imageFrameEncodeMs.remove(socket);
+              _imageFrameSizes.remove(socket);
+              _retryNotBefore = DateTime.now().add(_imageErrorDrainDelay);
+              _frameRequestedWhileBusy = true;
+              _scheduleImageFrame();
+            }
           } else if (reply == 'OK E') {
             mapStatus.value = 'ESP32 map updated';
           }
@@ -362,23 +675,190 @@ class Esp32ServerService extends GetxService {
     );
   }
 
+  Future<void> _handleV2Hello(Socket socket) async {
+    await _configurationReady;
+    if (!_clients.contains(socket)) return;
+    _invalidatePendingCapture();
+    for (final timer in _imageAckTimers.values) {
+      timer.cancel();
+    }
+    _imageAckTimers.clear();
+    _awaitingImageFrameAck.clear();
+    _imageFrameSentAt.clear();
+    _imageFrameEncodeMs.clear();
+    _imageFrameSizes.clear();
+    _imageClients.add(socket);
+    await _sendConfigAndRefresh(socket);
+  }
+
   void _drop(Socket socket) {
     _clients.remove(socket);
+    _imageClients.remove(socket);
+    _configuredV2Clients.remove(socket);
+    _awaitingImageFrameAck.remove(socket);
+    _imageAckTimers.remove(socket)?.cancel();
+    _imageFrameSentAt.remove(socket);
+    _imageFrameEncodeMs.remove(socket);
+    _imageFrameSizes.remove(socket);
     socket.destroy();
+    if (_imageClients.isEmpty) {
+      _invalidatePendingCapture();
+      _imageMetricsTimer?.cancel();
+      _imageMetricsTimer = null;
+    }
     connected.value = _clients.isNotEmpty;
     status.value = connected.value ? 'ESP32 connected' : 'ESP32 disconnected';
   }
 
   void _broadcastMap() {
     final snapshot = _buildMapSnapshot();
+    final hasRoute = _route != null && _route!.points.length >= 2;
+    if (!hasRoute && _imageClients.isNotEmpty) stopImageStream();
     for (final socket in _clients.toList()) {
-      _writeLines(socket, snapshot);
+      if (_imageClients.contains(socket)) {
+        if (!_configuredV2Clients.contains(socket)) continue;
+        if (hasRoute) {
+          if (displayConfig.value.mode == Esp32RenderMode.image) {
+            _scheduleImageFrame();
+          } else {
+            unawaited(_sendVectorSnapshot(socket));
+          }
+        }
+      } else {
+        _writeLines(socket, snapshot);
+      }
     }
   }
 
   void _broadcastPosition() {
     for (final socket in _clients.toList()) {
-      _writePosition(socket);
+      if (_imageClients.contains(socket)) {
+        if (!_configuredV2Clients.contains(socket)) continue;
+        if (displayConfig.value.mode == Esp32RenderMode.image) {
+          _scheduleImageFrame();
+        } else {
+          _writePosition(socket);
+        }
+      } else {
+        _writePosition(socket);
+      }
+    }
+  }
+
+  void _scheduleImageFrame() {
+    if (_imageClients.isEmpty ||
+        !_imageClients.any(_configuredV2Clients.contains) ||
+        displayConfig.value.mode != Esp32RenderMode.image ||
+        _captureMapFrame == null ||
+        _route == null ||
+        _route!.points.length < 2) {
+      return;
+    }
+    if (_imageClients.any(_awaitingImageFrameAck.containsKey)) {
+      _frameRequestedWhileBusy = true;
+      return;
+    }
+    if (_frameCaptureInFlight) {
+      _frameRequestedWhileBusy = true;
+      return;
+    }
+    if (_imageFrameTimer != null) return;
+
+    final now = DateTime.now();
+    final elapsed = _lastFrameSentAt == null
+        ? _imageFrameInterval
+        : now.difference(_lastFrameSentAt!);
+    var delay = elapsed >= _imageFrameInterval
+        ? Duration.zero
+        : _imageFrameInterval - elapsed;
+    final retryAt = _retryNotBefore;
+    if (retryAt != null) {
+      final retryDelay = retryAt.difference(now);
+      if (retryDelay > delay) delay = retryDelay;
+      if (retryDelay <= Duration.zero) _retryNotBefore = null;
+    }
+    _imageFrameTimer = Timer(delay, () {
+      _imageFrameTimer = null;
+      unawaited(_captureAndSendImageFrame());
+    });
+  }
+
+  Future<void> _captureAndSendImageFrame() async {
+    final capture = _captureMapFrame;
+    if (capture == null || _imageClients.isEmpty || _frameCaptureInFlight) {
+      return;
+    }
+    if (_imageClients.any(_awaitingImageFrameAck.containsKey)) {
+      _frameRequestedWhileBusy = true;
+      return;
+    }
+    _frameCaptureInFlight = true;
+    _frameRequestedWhileBusy = false;
+    final session = _imageSession;
+    try {
+      final capturedFrame = await capture();
+      if (capturedFrame == null || capturedFrame.jpeg.isEmpty) return;
+      if (session != _imageSession || _imageClients.isEmpty) return;
+      final jpeg = capturedFrame.jpeg;
+      final jpegEncodeMs = capturedFrame.encodeMs;
+      if (jpeg.length > maxJpegFrameBytes) {
+        mapStatus.value = 'Map image too large (${jpeg.length} bytes)';
+        return;
+      }
+
+      _frameSequence = (_frameSequence + 1) & 0xFFFFFFFF;
+      if (_frameSequence == 0) _frameSequence = 1;
+      final frameId = _frameSequence;
+      final encoded = await compute(_encodeJpegAsBase64, jpeg);
+      if (session != _imageSession || _imageClients.isEmpty) return;
+      final packet = StringBuffer('I,$frameId,${jpeg.length}\n');
+      for (var start = 0; start < encoded.length; start += _base64ChunkLength) {
+        final end = math.min(start + _base64ChunkLength, encoded.length);
+        packet
+          ..write('J,$frameId,')
+          ..write(encoded.substring(start, end))
+          ..write('\n');
+      }
+      packet.write('F,$frameId\n');
+      final frameBytes = utf8.encode(packet.toString());
+      final sockets = _imageClients
+          .where(_configuredV2Clients.contains)
+          .toList();
+      _lastFrameSentAt = DateTime.now();
+      mapStatus.value = 'Sending map image (${jpeg.length} bytes)';
+      for (final socket in sockets) {
+        _awaitingImageFrameAck[socket] = frameId;
+        final sentAt = DateTime.now();
+        _imageFrameSentAt[socket] = sentAt;
+        _imageFrameEncodeMs[socket] = jpegEncodeMs;
+        _imageFrameSizes[socket] = jpeg.length;
+        _imageAckTimers[socket]?.cancel();
+        _imageAckTimers[socket] = Timer(_imageAckTimeout, () {
+          if (_awaitingImageFrameAck[socket] != frameId) return;
+          _awaitingImageFrameAck.remove(socket);
+          _imageAckTimers.remove(socket);
+          _imageFrameSentAt.remove(socket);
+          _imageFrameEncodeMs.remove(socket);
+          _imageFrameSizes.remove(socket);
+          mapStatus.value = 'ESP32 frame $frameId timed out; retrying latest';
+          _frameRequestedWhileBusy = true;
+          _scheduleImageFrame();
+        });
+        socket.add(frameBytes);
+      }
+    } on Object catch (error) {
+      status.value = 'Map image capture failed: $error';
+      for (final socket in _imageClients) {
+        _awaitingImageFrameAck.remove(socket);
+        _imageAckTimers.remove(socket)?.cancel();
+        _imageFrameSentAt.remove(socket);
+        _imageFrameEncodeMs.remove(socket);
+        _imageFrameSizes.remove(socket);
+      }
+      _frameRequestedWhileBusy = false;
+    } finally {
+      _frameCaptureInFlight = false;
+      if (_frameRequestedWhileBusy) _scheduleImageFrame();
     }
   }
 
@@ -435,3 +915,5 @@ class MapPoint {
   final double x;
   final double y;
 }
+
+String _encodeJpegAsBase64(Uint8List jpeg) => base64Encode(jpeg);
