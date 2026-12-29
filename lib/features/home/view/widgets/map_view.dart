@@ -69,9 +69,13 @@ class MapView extends StatelessWidget {
           maxZoom: MapConstants.maxZoom,
           tileProvider: tileProvider,
           reset: tileReset,
-          evictErrorTileStrategy: EvictErrorTileStrategy.notVisibleRespectMargin,
+          evictErrorTileStrategy:
+              EvictErrorTileStrategy.notVisibleRespectMargin,
         ),
-        if (showPendingLine && routeStart != null && target != null && routePoints.isEmpty)
+        if (showPendingLine &&
+            routeStart != null &&
+            target != null &&
+            routePoints.isEmpty)
           PolylineLayer(
             polylines: [
               Polyline(
@@ -87,9 +91,9 @@ class MapView extends StatelessWidget {
             polylines: [
               Polyline(
                 points: routePoints,
-                strokeWidth: 6,
+                strokeWidth: 8,
                 color: AppColors.primary,
-                borderStrokeWidth: 2,
+                borderStrokeWidth: 3,
                 borderColor: AppColors.white,
               ),
             ],

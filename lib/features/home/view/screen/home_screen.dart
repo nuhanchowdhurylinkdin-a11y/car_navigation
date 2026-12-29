@@ -7,8 +7,11 @@ import '../../../../core/utils/constants/colors.dart';
 import '../../../directions/controller/route_controller.dart';
 import '../../../location/controller/location_controller.dart';
 import '../../../navigation/logic/navigation_simulator.dart';
+import '../../../navigation/view/bike_marker.dart';
 import '../../../navigation/view/car_marker.dart';
 import '../../controller/home_controller.dart';
+import '../../../device/esp32_server_service.dart';
+import '../widgets/esp32_display_dialog.dart';
 import '../widgets/location_status_card.dart';
 import '../widgets/manual_start_sheet.dart';
 import '../widgets/map_controls.dart';
@@ -42,23 +45,31 @@ class HomeScreen extends GetView<HomeController> {
         child: Scaffold(
           body: Stack(
             children: [
-              Obx(
-                () => MapView(
-                  mapController: controller.mapController,
-                  tileProvider: controller.tileProvider,
-                  tileReset: controller.tileReset,
-                  userPosition: location.position.value,
-                  destination: route.destination.value,
-                  manualStart: route.manualStart.value,
-                  routePoints: route.path.value?.points ?? const [],
-                  showPendingLine: route.status.value == RouteStatus.loading,
-                  onLongPress: navigation.isActive
-                      ? null
-                      : route.onMapLongPress,
-                  onUserGesture: controller.onMapGesture,
-                  routeOverlay: Obx(_travelledLayer),
-                  topOverlay: Obx(_topOverlay),
+              RepaintBoundary(
+                key: controller.mapFrameBoundaryKey,
+                child: Obx(
+                  () => MapView(
+                    mapController: controller.mapController,
+                    tileProvider: controller.tileProvider,
+                    tileReset: controller.tileReset,
+                    userPosition: location.position.value,
+                    destination: route.destination.value,
+                    manualStart: route.manualStart.value,
+                    routePoints: route.path.value?.points ?? const [],
+                    showPendingLine: route.status.value == RouteStatus.loading,
+                    onLongPress: navigation.isActive
+                        ? null
+                        : route.onMapLongPress,
+                    onUserGesture: controller.onMapGesture,
+                    routeOverlay: Obx(_travelledLayer),
+                    topOverlay: Obx(_carLayer),
+                  ),
                 ),
+              ),
+              Positioned(
+                top: MediaQuery.paddingOf(context).top + 76,
+                left: 12,
+                child: _displaySettingsButton(context),
               ),
               Align(
                 alignment: Alignment.topCenter,
@@ -146,57 +157,53 @@ class HomeScreen extends GetView<HomeController> {
           point: car,
           width: CarMarker.size,
           height: CarMarker.size,
-          child: CarMarker(bearing: bearing),
+          child:
+              controller.esp32.displayConfig.value.vehicle == Esp32Vehicle.bike
+              ? BikeMarker(bearing: bearing)
+              : CarMarker(bearing: bearing),
         ),
       ],
     );
   }
 
-  Widget _topOverlay() {
-    final connected = controller.esp32.connected.value;
-    final mapStatus = controller.esp32.mapStatus.value;
-    return Stack(
-      children: [
-        _carLayer(),
-        Positioned(
-          top: 44,
-          left: 12,
-          right: 12,
-          child: Align(
-            alignment: Alignment.topRight,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: AppColors.white,
-                borderRadius: BorderRadius.circular(16),
-                boxShadow: const [
-                  BoxShadow(color: Color(0x22000000), blurRadius: 6),
-                ],
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    connected ? Icons.wifi_rounded : Icons.wifi_off_rounded,
-                    size: 15,
-                    color: connected ? AppColors.success : AppColors.warning,
-                  ),
-                  const SizedBox(width: 5),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 190),
-                    child: Text(
-                      connected ? mapStatus : 'ESP32 disconnected',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(Get.context!).textTheme.labelSmall,
-                    ),
-                  ),
-                ],
-              ),
+  Widget _displaySettingsButton(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      color: colors.surface,
+      borderRadius: BorderRadius.circular(18),
+      elevation: 3,
+      shadowColor: colors.shadow.withValues(alpha: 0.3),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () async {
+          await controller.esp32.waitForConfig();
+          if (!context.mounted) return;
+          final config = await showDialog<Esp32DisplayConfig>(
+            context: context,
+            builder: (_) => Esp32DisplayDialog(
+              initialConfig: controller.esp32.displayConfig.value,
             ),
+          );
+          if (config != null) await controller.esp32.setDisplayConfig(config);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.layers_outlined, size: 20, color: colors.primary),
+              const SizedBox(width: 6),
+              Text(
+                'Theme',
+                style: TextStyle(
+                  color: colors.onSurface,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
           ),
         ),
-      ],
+      ),
     );
   }
 
